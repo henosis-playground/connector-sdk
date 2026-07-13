@@ -1,0 +1,22 @@
+[package]
+name = "connector-sdk-conformance"
+version = "0.1.0"
+description = "Deterministic consumer conformance probes for the Henosis connector SDK"
+repository.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+blake3.workspace = true
+buffa.workspace = true
+connector-sdk.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+workspace-hack = { version = "0.0.0", path = "../workspace-hack" }
+
+[lints]
+workspace = true

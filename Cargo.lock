@@ -285,6 +285,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "connector-sdk-conformance"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "buffa",
+ "connector-sdk",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "workspace-hack 0.0.0",
+]
+
+[[package]]
 name = "connectrpc"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
