@@ -36,6 +36,15 @@ pub(crate) struct ReportSnapshot {
 }
 
 impl ReportSnapshot {
+    pub(crate) fn is_ready(&self) -> bool {
+        !self.report.dispositions.is_empty()
+            && self.report.dispositions.iter().all(|item| {
+                item.kind
+                    .as_ref()
+                    .is_some_and(|kind| kind.to_i32() == ComponentDispositionKind::Ready as i32)
+            })
+    }
+
     pub(crate) fn request(&self) -> ReportSliceRequest {
         ReportSliceRequest {
             request_id: Some(self.request_id.clone()),

@@ -197,6 +197,13 @@ where
                 if digest != current.desired_digest {
                     return Err(RuntimeError::SequenceConflict(sequence));
                 }
+                if current
+                    .last_report
+                    .as_ref()
+                    .is_some_and(ReportSnapshot::is_ready)
+                {
+                    return Ok(sequence);
+                }
                 drop(_guard);
                 self.schedule(graph_id, Duration::ZERO).await;
                 return Ok(sequence);
@@ -268,8 +275,14 @@ where
             if recovered.desired_digest() != checkpoint.desired_digest {
                 return Err(RuntimeError::SequenceConflict(checkpoint.slice.sequence));
             }
-            self.schedule(checkpoint.slice.graph_id, Duration::ZERO)
-                .await;
+            if !checkpoint
+                .last_report
+                .as_ref()
+                .is_some_and(ReportSnapshot::is_ready)
+            {
+                self.schedule(checkpoint.slice.graph_id, Duration::ZERO)
+                    .await;
+            }
             count += 1;
         }
         Ok(count)
@@ -607,6 +620,25 @@ where
         outcome: ApplyOutcome,
     ) -> Result<Option<Duration>, RuntimeError> {
         match outcome {
+            ApplyOutcome::Ready {
+                outputs,
+                diagnostics,
+                publication,
+            } => {
+                checkpoint.plan = None;
+                let publication_id = self.connector.publication_id(&checkpoint.slice, &outputs);
+                let snapshot = report::build(
+                    &checkpoint.slice,
+                    Disposition::Ready,
+                    outputs,
+                    diagnostics,
+                    publication,
+                    publication_id,
+                )?;
+                self.publish(checkpoint, snapshot).await?;
+                Span::current().record(crate::telemetry::RECONCILE_OUTCOME, "ready");
+                Ok(None)
+            }
             ApplyOutcome::Progress(diagnostics) | ApplyOutcome::Stale(diagnostics) => {
                 checkpoint.plan = None;
                 let snapshot = report::build(

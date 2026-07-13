@@ -240,6 +240,15 @@ pub enum PlanOutcome<P> {
 
 /// Result of applying one SDK-approved immutable plan.
 pub enum ApplyOutcome {
+    /// The complete approved plan reached READY, including apply-time outputs.
+    Ready {
+        /// One output for every current component, or none for an empty slice.
+        outputs: Vec<Output>,
+        /// Non-error diagnostics that accompany readiness.
+        diagnostics: Vec<Diagnostic>,
+        /// Target-native evidence.
+        publication: Option<Publication>,
+    },
     /// One effect reached its postcondition; re-observe immediately.
     Progress(Vec<Diagnostic>),
     /// A freshness fence changed without mutation; replan immediately.
