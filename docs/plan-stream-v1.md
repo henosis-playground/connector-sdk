@@ -1,6 +1,6 @@
 # Connector plan stream v1
 
-`henosis.dev/connector-plan/v1` is the authoritative durable plan contract. Git and the connector local filesystem are not records of plan approval. The SDK appends the complete JSON envelope to S2 before it checkpoints an applyable plan or calls `Connector::apply`. Local `plans/` files are caches recoverable from S2.
+`henosis.dev/connector-plan/v1` is the authoritative durable plan contract. Git and the connector local filesystem are not records of plan approval. The SDK appends the complete JSON envelope to S2 before it checkpoints an applicable plan or calls `Connector::apply`. Local `plans/` files are caches recoverable from S2.
 
 ```json
 {

@@ -180,7 +180,7 @@ where
         request: &ReconcileSliceRequestView<'_>,
     ) -> Result<u64, RuntimeError> {
         let slice = TargetSlice::from_request(self.connector.name(), request)?;
-        let desired = self.connector.decode(&slice)?;
+        let mut desired = self.connector.decode(&slice)?;
         let graph_id = slice.graph_id;
         let sequence = slice.sequence;
         let digest = slice.desired_digest();
@@ -214,11 +214,11 @@ where
                     "component definitions changed within one graph generation".into(),
                 ));
             }
-            self.connector.validate_transition(
+            self.connector.prepare_transition(
                 &current.slice,
                 &current.desired,
                 &slice,
-                &desired,
+                &mut desired,
             )?;
         }
         self.save(&Checkpoint {

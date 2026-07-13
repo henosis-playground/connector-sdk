@@ -305,6 +305,19 @@ pub trait Connector: Send + Sync + 'static {
         Ok(())
     }
 
+    /// Carry connector-owned transition context into the accepted desired
+    /// level. The default preserves validation-only behavior; connectors that
+    /// must plan removals can annotate `next_desired` from retained state.
+    fn prepare_transition(
+        &self,
+        previous_slice: &TargetSlice,
+        previous_desired: &Self::Desired,
+        next_slice: &TargetSlice,
+        next_desired: &mut Self::Desired,
+    ) -> Result<(), ContractError> {
+        self.validate_transition(previous_slice, previous_desired, next_slice, next_desired)
+    }
+
     /// Declare the native serialization scope explicitly.
     fn concurrency_scope(&self, desired: &Self::Desired) -> ConcurrencyScope;
 
