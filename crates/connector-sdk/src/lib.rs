@@ -39,6 +39,7 @@ pub use lifecycle::Publication;
 pub use lifecycle::RetireContext;
 pub use lifecycle::RetireOutcome;
 pub use lifecycle::Retry;
+pub use report::default_publication_id;
 pub use runtime::Runtime;
 pub use runtime::RuntimeConfig;
 pub use runtime::RuntimeError;

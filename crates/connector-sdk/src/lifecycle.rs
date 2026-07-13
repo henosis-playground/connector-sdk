@@ -296,6 +296,13 @@ pub trait Connector: Send + Sync + 'static {
     /// Declare the native serialization scope explicitly.
     fn concurrency_scope(&self, desired: &Self::Desired) -> ConcurrencyScope;
 
+    /// Derive the stable publication identity for one complete READY level.
+    /// Connectors with an established producer contract may override the SDK
+    /// default while retaining SDK-owned report construction and replay.
+    fn publication_id(&self, slice: &TargetSlice, outputs: &[Output]) -> Option<[u8; 16]> {
+        crate::default_publication_id(slice, outputs)
+    }
+
     /// Observe every target fact that can affect planning/readiness.
     async fn observe(
         &self,

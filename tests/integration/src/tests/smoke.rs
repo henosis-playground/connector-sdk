@@ -47,6 +47,7 @@ struct TestConnector {
     pass: AtomicUsize,
     decodes: Arc<AtomicUsize>,
     reject_transition: bool,
+    retirement_waits: AtomicUsize,
 }
 
 #[async_trait::async_trait]
@@ -139,7 +140,15 @@ impl Connector for TestConnector {
         _context: RetireContext<'_>,
         _desired: Option<&Self::Desired>,
     ) -> RetireOutcome {
-        RetireOutcome::Orphaned
+        if self
+            .retirement_waits
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| value.checked_sub(1))
+            .is_ok()
+        {
+            RetireOutcome::Waiting(connector_sdk::Retry::after(Duration::from_millis(10)))
+        } else {
+            RetireOutcome::Orphaned
+        }
     }
 }
 
@@ -187,6 +196,7 @@ async fn runtime_persists_plan_applies_once_and_reports_complete_ready() {
             pass: AtomicUsize::new(0),
             decodes: Arc::new(AtomicUsize::new(0)),
             reject_transition: false,
+            retirement_waits: AtomicUsize::new(0),
         },
         callback.clone(),
     )
@@ -231,6 +241,7 @@ async fn equal_sequence_conflict_is_rejected_after_atomic_acceptance() {
             pass: AtomicUsize::new(0),
             decodes: Arc::new(AtomicUsize::new(0)),
             reject_transition: false,
+            retirement_waits: AtomicUsize::new(0),
         },
         Arc::new(FakeCallback::default()),
     )
@@ -257,6 +268,7 @@ async fn transition_validation_receives_retained_desired_state() {
             pass: AtomicUsize::new(0),
             decodes: Arc::new(AtomicUsize::new(0)),
             reject_transition: true,
+            retirement_waits: AtomicUsize::new(0),
         },
         Arc::new(FakeCallback::default()),
     )
@@ -288,6 +300,7 @@ async fn restart_reuses_persisted_decode_output() {
             pass: AtomicUsize::new(0),
             decodes: Arc::clone(&decodes),
             reject_transition: false,
+            retirement_waits: AtomicUsize::new(0),
         },
         callback.clone(),
     )
@@ -303,12 +316,65 @@ async fn restart_reuses_persisted_decode_output() {
             pass: AtomicUsize::new(1),
             decodes: Arc::clone(&decodes),
             reject_transition: false,
+            retirement_waits: AtomicUsize::new(0),
         },
         callback,
     )
     .unwrap();
     assert_eq!(recovered.resume().await.unwrap(), 1);
     assert_eq!(decodes.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn conformance_push_ready_and_durable_waiting_retire() {
+    let root = tempfile::tempdir().unwrap();
+    let callback = Arc::new(FakeCallback::default());
+    let runtime = Runtime::new(
+        RuntimeConfig::new(root.path().into()),
+        TestConnector {
+            pass: AtomicUsize::new(1),
+            decodes: Arc::new(AtomicUsize::new(0)),
+            reject_transition: false,
+            retirement_waits: AtomicUsize::new(1),
+        },
+        callback.clone(),
+    )
+    .unwrap();
+    let request = request(12, "value");
+    let bytes = request.encode_to_vec();
+    let view = ReconcileSliceRequestView::decode_view(&bytes).unwrap();
+    runtime.accept(&view).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if callback.reports.lock().unwrap().iter().any(|request| {
+                request.report.as_option().unwrap().dispositions.iter().all(|item| {
+                    item.kind.as_ref().is_some_and(|kind| {
+                        kind.to_i32() == ComponentDispositionKind::Ready as i32
+                    })
+                })
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    assert!(matches!(
+        runtime.retire([1; 16], 1, 13).await,
+        Err(connector_sdk::RuntimeError::RetirementPending(_))
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if runtime.retire([1; 16], 1, 13).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 fn request(sequence: u64, context: &str) -> ReconcileSliceRequest {

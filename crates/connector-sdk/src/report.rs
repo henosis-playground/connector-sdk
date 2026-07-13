@@ -52,6 +52,7 @@ pub(crate) fn build(
     outputs: Vec<Output>,
     diagnostics: Vec<Diagnostic>,
     publication: Option<Publication>,
+    publication_id: Option<[u8; 16]>,
 ) -> Result<ReportSnapshot, RuntimeError> {
     if disposition != Disposition::Ready && !outputs.is_empty() {
         return Err(RuntimeError::State(
@@ -125,7 +126,15 @@ pub(crate) fn build(
         report.publication = buffa::MessageField::some(publication);
     }
     let publication_id = if disposition == Disposition::Ready && !report.outputs.is_empty() {
-        Some(stable_publication_id(&report))
+        Some(
+            publication_id
+                .ok_or_else(|| {
+                    RuntimeError::State(
+                        "publishing READY report requires a stable publication identity".into(),
+                    )
+                })?
+                .to_vec(),
+        )
     } else {
         None
     };
@@ -201,21 +210,26 @@ fn wire_diagnostic(diagnostic: Diagnostic) -> WireDiagnostic {
     value
 }
 
-fn stable_publication_id(report: &SliceReport) -> Vec<u8> {
+/// SDK default publication identity over graph, generation, connector, and
+/// sorted complete outputs. Native evidence and slice sequence are excluded.
+pub fn default_publication_id(slice: &TargetSlice, outputs: &[Output]) -> Option<[u8; 16]> {
+    if outputs.is_empty() {
+        return None;
+    }
     let mut name = Vec::new();
     name.extend_from_slice(b"henosis.dev/connector-publication/v1\0");
-    name.extend_from_slice(report.graph_id.as_deref().unwrap_or_default());
-    name.extend_from_slice(&report.generation.unwrap_or_default().to_be_bytes());
-    name.extend_from_slice(report.connector.as_deref().unwrap_or_default().as_bytes());
-    for output in &report.outputs {
-        name.extend_from_slice(output.component_spec_hash.as_deref().unwrap_or_default());
-        let values = output.values_json.as_deref().unwrap_or_default();
+    name.extend_from_slice(&slice.graph_id);
+    name.extend_from_slice(&slice.generation.to_be_bytes());
+    name.extend_from_slice(slice.connector.as_bytes());
+    let mut outputs = outputs.iter().collect::<Vec<_>>();
+    outputs.sort_by_key(|output| output.component_spec_hash);
+    for output in outputs {
+        name.extend_from_slice(&output.component_spec_hash);
+        let values = serde_json::to_vec(&output.values).ok()?;
         name.extend_from_slice(&(values.len() as u64).to_be_bytes());
-        name.extend_from_slice(values);
+        name.extend_from_slice(&values);
     }
-    Uuid::new_v5(&PUBLICATION_NAMESPACE, &name)
-        .as_bytes()
-        .to_vec()
+    Some(*Uuid::new_v5(&PUBLICATION_NAMESPACE, &name).as_bytes())
 }
 
 #[cfg(test)]
@@ -246,6 +260,7 @@ mod tests {
                 revision: "one".into(),
                 uri: "test://one".into(),
             }),
+            Some([9; 16]),
         )
         .unwrap();
         let second = build(
@@ -257,6 +272,7 @@ mod tests {
                 revision: "two".into(),
                 uri: "test://two".into(),
             }),
+            Some([9; 16]),
         )
         .unwrap();
 
@@ -279,6 +295,7 @@ mod tests {
             Disposition::Ready,
             Vec::new(),
             vec![Diagnostic::warning("test.empty", "nothing remains")],
+            None,
             None,
         )
         .unwrap();
@@ -309,6 +326,7 @@ mod tests {
                 Diagnostic::error("test.contract", "contract failed")
                     .contract_failure(detail.clone()),
             ],
+            None,
             None,
         )
         .unwrap();

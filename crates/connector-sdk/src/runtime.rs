@@ -73,6 +73,9 @@ pub enum RuntimeError {
     /// Connector target policy blocked retirement.
     #[error("retirement blocked: {0}")]
     Retirement(String),
+    /// Retirement was durably accepted and remains in progress.
+    #[error("retirement is pending: {0}")]
+    RetirementPending(String),
 }
 
 impl RuntimeError {
@@ -116,7 +119,15 @@ struct Checkpoint<D> {
     #[serde(default)]
     last_report: Option<ReportSnapshot>,
     #[serde(default)]
+    retirement: Option<RetirementRequest>,
+    #[serde(default)]
     retired: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct RetirementRequest {
+    generation: u64,
+    sequence: u64,
 }
 
 impl<C> Runtime<C>
@@ -158,7 +169,7 @@ where
         let lock = self.graph_lock(graph_id).await;
         let _guard = lock.lock().await;
         if let Some(current) = self.load(graph_id)? {
-            if current.retired {
+            if current.retired || current.retirement.is_some() {
                 return Err(RuntimeError::Retired);
             }
             if sequence < current.slice.sequence {
@@ -198,6 +209,7 @@ where
             desired,
             plan: None,
             last_report: None,
+            retirement: None,
             retired: false,
         })?;
         drop(_guard);
@@ -217,6 +229,12 @@ where
             }
             let checkpoint = self.load_path(&path)?;
             if checkpoint.retired {
+                continue;
+            }
+            if checkpoint.retirement.is_some() {
+                self.schedule(checkpoint.slice.graph_id, Duration::ZERO)
+                    .await;
+                count += 1;
                 continue;
             }
             let recovered = self
@@ -239,9 +257,10 @@ where
         Ok(count)
     }
 
-    /// Execute target-owned retirement and persist the terminal fence.
+    /// Durably accept target-owned retirement and persist the terminal fence.
+    /// A waiting target outcome remains scheduled across process restart.
     pub async fn retire(
-        &self,
+        self: &Arc<Self>,
         graph_id: [u8; 16],
         generation: u64,
         sequence: u64,
@@ -249,7 +268,7 @@ where
         let lock = self.graph_lock(graph_id).await;
         let _guard = lock.lock().await;
         let mut checkpoint = self.load(graph_id)?;
-        if let Some(current) = &checkpoint {
+        if let Some(current) = &mut checkpoint {
             if generation != current.slice.generation || sequence < current.slice.sequence {
                 return Err(RuntimeError::State(
                     "retire identity does not match the retained level".into(),
@@ -258,31 +277,43 @@ where
             if current.retired {
                 return Ok(generation);
             }
+            current.retirement = Some(RetirementRequest {
+                generation,
+                sequence,
+            });
+            current.plan = None;
+            current.last_report = None;
+            self.save(current)?;
         }
-        let context = RetireContext {
-            connector: self.connector.name(),
-            graph_id,
-            generation,
-            sequence,
-        };
-        match self
+        let outcome = self
             .connector
-            .retire(context, checkpoint.as_ref().map(|value| &value.desired))
-            .await
-        {
+            .retire(
+                RetireContext {
+                    connector: self.connector.name(),
+                    graph_id,
+                    generation,
+                    sequence,
+                },
+                checkpoint.as_ref().map(|value| &value.desired),
+            )
+            .await;
+        match outcome {
             RetireOutcome::Absent | RetireOutcome::Orphaned => {
                 if let Some(checkpoint) = &mut checkpoint {
                     checkpoint.retired = true;
-                    checkpoint.plan = None;
-                    checkpoint.last_report = None;
+                    checkpoint.retirement = None;
                     self.save(checkpoint)?;
                 }
                 Ok(generation)
             }
-            RetireOutcome::Waiting(retry) => Err(RuntimeError::Retirement(format!(
-                "target requested retry after {:?}",
-                retry.after
-            ))),
+            RetireOutcome::Waiting(retry) => {
+                drop(_guard);
+                self.schedule(graph_id, retry.after).await;
+                Err(RuntimeError::RetirementPending(format!(
+                    "target requested retry after {:?}",
+                    retry.after
+                )))
+            }
             RetireOutcome::Blocked(diagnostics) => Err(RuntimeError::Retirement(
                 diagnostics
                     .into_iter()
@@ -304,6 +335,38 @@ where
             .ok_or_else(|| RuntimeError::State("accepted checkpoint is missing".into()))?;
         if checkpoint.retired {
             return Ok(None);
+        }
+        if let Some(retirement) = checkpoint.retirement {
+            let outcome = self
+                .connector
+                .retire(
+                    RetireContext {
+                        connector: self.connector.name(),
+                        graph_id,
+                        generation: retirement.generation,
+                        sequence: retirement.sequence,
+                    },
+                    Some(&checkpoint.desired),
+                )
+                .await;
+            return match outcome {
+                RetireOutcome::Absent | RetireOutcome::Orphaned => {
+                    checkpoint.retired = true;
+                    checkpoint.retirement = None;
+                    checkpoint.plan = None;
+                    checkpoint.last_report = None;
+                    self.save(&checkpoint)?;
+                    Ok(None)
+                }
+                RetireOutcome::Waiting(retry) => Ok(Some(retry.after)),
+                RetireOutcome::Blocked(diagnostics) => Err(RuntimeError::Retirement(
+                    diagnostics
+                        .into_iter()
+                        .map(|diagnostic| diagnostic.message)
+                        .collect::<Vec<_>>()
+                        .join("; "),
+                )),
+            };
         }
         let slice = checkpoint.slice.clone();
         let scope = self.connector.concurrency_scope(&checkpoint.desired);
@@ -402,12 +465,14 @@ where
                 publication,
             } => {
                 checkpoint.plan = None;
+                let publication_id = self.connector.publication_id(&checkpoint.slice, &outputs);
                 let snapshot = report::build(
                     &checkpoint.slice,
                     Disposition::Ready,
                     outputs,
                     diagnostics,
                     publication,
+                    publication_id,
                 )?;
                 self.publish(checkpoint, snapshot).await?;
                 Span::current().record(crate::telemetry::RECONCILE_OUTCOME, "ready");
@@ -431,6 +496,7 @@ where
                         "immutable review plan persisted; apply is scheduled",
                     )],
                     None,
+                    None,
                 )?;
                 self.publish(checkpoint, snapshot).await?;
                 Span::current().record(crate::telemetry::RECONCILE_OUTCOME, "planned");
@@ -444,6 +510,7 @@ where
                     Vec::new(),
                     diagnostics,
                     None,
+                    None,
                 )?;
                 self.publish(checkpoint, snapshot).await?;
                 Span::current().record(crate::telemetry::RECONCILE_OUTCOME, "failed");
@@ -455,6 +522,7 @@ where
                     Disposition::Reconciling,
                     Vec::new(),
                     diagnostics,
+                    None,
                     None,
                 )?;
                 self.publish(checkpoint, snapshot).await?;
@@ -479,6 +547,7 @@ where
                     Vec::new(),
                     diagnostics,
                     None,
+                    None,
                 )?;
                 self.publish(checkpoint, snapshot).await?;
                 Span::current().record(crate::telemetry::RECONCILE_OUTCOME, "progress");
@@ -492,6 +561,7 @@ where
                     Vec::new(),
                     diagnostics,
                     None,
+                    None,
                 )?;
                 self.publish(checkpoint, snapshot).await?;
                 Span::current().record(crate::telemetry::RECONCILE_OUTCOME, "failed");
@@ -503,6 +573,7 @@ where
                     Disposition::Reconciling,
                     Vec::new(),
                     diagnostics,
+                    None,
                     None,
                 )?;
                 self.publish(checkpoint, snapshot).await?;
