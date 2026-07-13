@@ -139,7 +139,7 @@ fn connect_error(error: RuntimeError) -> ConnectError {
         RuntimeError::Retired | RuntimeError::SequenceConflict(_) | RuntimeError::Retirement(_) => {
             ErrorCode::FailedPrecondition
         }
-        RuntimeError::Callback(_) => ErrorCode::Unavailable,
+        RuntimeError::Callback(_) | RuntimeError::RetirementPending(_) => ErrorCode::Unavailable,
         RuntimeError::State(_) => ErrorCode::Internal,
     };
     ConnectError::new(code, error.to_string())

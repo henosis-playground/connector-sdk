@@ -5,6 +5,8 @@ use std::collections::BTreeSet;
 use henosis_proto::proto::henosis::v1::ComponentDisposition;
 use henosis_proto::proto::henosis::v1::ComponentDispositionKind;
 use henosis_proto::proto::henosis::v1::ComponentOutputs;
+use henosis_proto::proto::henosis::v1::ContractFailureDetail as WireContractFailureDetail;
+use henosis_proto::proto::henosis::v1::ContractFailureKind as WireContractFailureKind;
 use henosis_proto::proto::henosis::v1::Diagnostic as WireDiagnostic;
 use henosis_proto::proto::henosis::v1::DiagnosticSeverity as WireSeverity;
 use henosis_proto::proto::henosis::v1::PublicationEvidence;
@@ -50,6 +52,7 @@ pub(crate) fn build(
     outputs: Vec<Output>,
     diagnostics: Vec<Diagnostic>,
     publication: Option<Publication>,
+    publication_id: Option<[u8; 16]>,
 ) -> Result<ReportSnapshot, RuntimeError> {
     if disposition != Disposition::Ready && !outputs.is_empty() {
         return Err(RuntimeError::State(
@@ -58,10 +61,26 @@ pub(crate) fn build(
     }
     if disposition == Disposition::Ready {
         validate_complete_outputs(slice, &outputs)?;
-        if publication.is_none() {
+        if diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.severity == crate::DiagnosticSeverity::Error)
+        {
             return Err(RuntimeError::State(
-                "READY report requires publication evidence".into(),
+                "READY report cannot contain error diagnostics".into(),
             ));
+        }
+        match (slice.components.is_empty(), publication.is_some()) {
+            (true, true) => {
+                return Err(RuntimeError::State(
+                    "empty READY slice must be non-publishing".into(),
+                ));
+            }
+            (false, false) => {
+                return Err(RuntimeError::State(
+                    "non-empty READY report requires publication evidence".into(),
+                ));
+            }
+            _ => {}
         }
     }
 
@@ -107,7 +126,15 @@ pub(crate) fn build(
         report.publication = buffa::MessageField::some(publication);
     }
     let publication_id = if disposition == Disposition::Ready && !report.outputs.is_empty() {
-        Some(stable_publication_id(&report))
+        Some(
+            publication_id
+                .ok_or_else(|| {
+                    RuntimeError::State(
+                        "publishing READY report requires a stable publication identity".into(),
+                    )
+                })?
+                .to_vec(),
+        )
     } else {
         None
     };
@@ -159,32 +186,190 @@ fn wire_diagnostic(diagnostic: Diagnostic) -> WireDiagnostic {
     if let Some(help) = diagnostic.help {
         value = value.with_help(help);
     }
+    if let Some(detail) = diagnostic.contract_failure {
+        let kind = match detail.kind {
+            crate::ContractFailureKind::Compile => WireContractFailureKind::Compile,
+            crate::ContractFailureKind::Render => WireContractFailureKind::Render,
+            crate::ContractFailureKind::Validate => WireContractFailureKind::Validate,
+            crate::ContractFailureKind::Resolve => WireContractFailureKind::Resolve,
+        };
+        value.contract_failure = buffa::MessageField::some(WireContractFailureDetail {
+            consumer: Some(detail.consumer),
+            producer: Some(detail.producer),
+            pinned_sha: Some(detail.pinned_sha),
+            resolved_sha: Some(detail.resolved_sha),
+            outputs_schema_at_pinned_json: Some(detail.outputs_schema_at_pinned_json),
+            outputs_schema_at_resolved_json: Some(detail.outputs_schema_at_resolved_json),
+            consumed_paths: detail.consumed_paths,
+            kind: Some(kind.into()),
+            excerpt: Some(detail.excerpt),
+            source_url: Some(detail.source_url),
+            ..Default::default()
+        });
+    }
     value
 }
 
-fn stable_publication_id(report: &SliceReport) -> Vec<u8> {
+/// SDK default publication identity over graph, generation, connector, and
+/// sorted complete outputs. Native evidence and slice sequence are excluded.
+pub fn default_publication_id(slice: &TargetSlice, outputs: &[Output]) -> Option<[u8; 16]> {
+    if outputs.is_empty() {
+        return None;
+    }
     let mut name = Vec::new();
     name.extend_from_slice(b"henosis.dev/connector-publication/v1\0");
-    name.extend_from_slice(report.graph_id.as_deref().unwrap_or_default());
-    name.extend_from_slice(&report.generation.unwrap_or_default().to_be_bytes());
-    name.extend_from_slice(report.connector.as_deref().unwrap_or_default().as_bytes());
-    for output in &report.outputs {
-        name.extend_from_slice(output.component_spec_hash.as_deref().unwrap_or_default());
-        let values = output.values_json.as_deref().unwrap_or_default();
+    name.extend_from_slice(&slice.graph_id);
+    name.extend_from_slice(&slice.generation.to_be_bytes());
+    name.extend_from_slice(slice.connector.as_bytes());
+    let mut outputs = outputs.iter().collect::<Vec<_>>();
+    outputs.sort_by_key(|output| output.component_spec_hash);
+    for output in outputs {
+        name.extend_from_slice(&output.component_spec_hash);
+        let values = serde_json::to_vec(&output.values).ok()?;
         name.extend_from_slice(&(values.len() as u64).to_be_bytes());
-        name.extend_from_slice(values);
+        name.extend_from_slice(&values);
     }
-    if let Some(publication) = report.publication.as_option() {
-        name.extend_from_slice(
-            publication
-                .revision
-                .as_deref()
-                .unwrap_or_default()
-                .as_bytes(),
+    Some(*Uuid::new_v5(&PUBLICATION_NAMESPACE, &name).as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build;
+    use crate::Component;
+    use crate::ContractFailureDetail;
+    use crate::ContractFailureKind;
+    use crate::Diagnostic;
+    use crate::Disposition;
+    use crate::Output;
+    use crate::Publication;
+    use crate::TargetSlice;
+
+    #[test]
+    fn publication_identity_ignores_native_evidence() {
+        let slice = non_empty_slice();
+        let outputs = vec![Output {
+            component_spec_hash: [2; 32],
+            values: serde_json::json!({"url":"https://example.test"}),
+        }];
+        let first = build(
+            &slice,
+            Disposition::Ready,
+            outputs.clone(),
+            Vec::new(),
+            Some(Publication {
+                revision: "one".into(),
+                uri: "test://one".into(),
+            }),
+            Some([9; 16]),
+        )
+        .unwrap();
+        let second = build(
+            &slice,
+            Disposition::Ready,
+            outputs,
+            Vec::new(),
+            Some(Publication {
+                revision: "two".into(),
+                uri: "test://two".into(),
+            }),
+            Some([9; 16]),
+        )
+        .unwrap();
+
+        assert_eq!(first.publication_id, second.publication_id);
+    }
+
+    #[test]
+    fn empty_ready_slice_is_non_publishing() {
+        let slice = TargetSlice {
+            graph_id: [1; 16],
+            generation: 1,
+            sequence: 4,
+            connector: "test".into(),
+            components: Vec::new(),
+            upstream_outputs: Vec::new(),
+            superseded_components: Vec::new(),
+        };
+        let snapshot = build(
+            &slice,
+            Disposition::Ready,
+            Vec::new(),
+            vec![Diagnostic::warning("test.empty", "nothing remains")],
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert!(snapshot.publication_id.is_none());
+        assert!(snapshot.report.publication.as_option().is_none());
+    }
+
+    #[test]
+    fn contract_failure_crosses_the_wire_losslessly() {
+        let detail = ContractFailureDetail {
+            consumer: "consumer".into(),
+            producer: "producer".into(),
+            pinned_sha: "pinned".into(),
+            resolved_sha: "resolved".into(),
+            outputs_schema_at_pinned_json: br#"{"type":"object"}"#.to_vec(),
+            outputs_schema_at_resolved_json: br#"{"type":"string"}"#.to_vec(),
+            consumed_paths: vec!["/url".into()],
+            kind: ContractFailureKind::Validate,
+            excerpt: "invalid url".into(),
+            source_url: "https://example.test/source".into(),
+        };
+        let snapshot = build(
+            &non_empty_slice(),
+            Disposition::Failed,
+            Vec::new(),
+            vec![
+                Diagnostic::error("test.contract", "contract failed")
+                    .contract_failure(detail.clone()),
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+        let wire = snapshot.report.diagnostics[0]
+            .contract_failure
+            .as_option()
+            .unwrap();
+
+        assert_eq!(wire.consumer.as_deref(), Some(detail.consumer.as_str()));
+        assert_eq!(wire.producer.as_deref(), Some(detail.producer.as_str()));
+        assert_eq!(wire.pinned_sha.as_deref(), Some(detail.pinned_sha.as_str()));
+        assert_eq!(
+            wire.resolved_sha.as_deref(),
+            Some(detail.resolved_sha.as_str())
         );
-        name.extend_from_slice(publication.uri.as_deref().unwrap_or_default().as_bytes());
+        assert_eq!(
+            wire.outputs_schema_at_pinned_json.as_deref(),
+            Some(detail.outputs_schema_at_pinned_json.as_slice())
+        );
+        assert_eq!(
+            wire.outputs_schema_at_resolved_json.as_deref(),
+            Some(detail.outputs_schema_at_resolved_json.as_slice())
+        );
+        assert_eq!(wire.consumed_paths, detail.consumed_paths);
+        assert_eq!(wire.excerpt.as_deref(), Some(detail.excerpt.as_str()));
+        assert_eq!(wire.source_url.as_deref(), Some(detail.source_url.as_str()));
     }
-    Uuid::new_v5(&PUBLICATION_NAMESPACE, &name)
-        .as_bytes()
-        .to_vec()
+
+    fn non_empty_slice() -> TargetSlice {
+        TargetSlice {
+            graph_id: [1; 16],
+            generation: 1,
+            sequence: 4,
+            connector: "test".into(),
+            components: vec![Component {
+                spec_hash: [2; 32],
+                name: "component".into(),
+                outputs_schema: br#"{"type":"object"}"#.to_vec(),
+                connector_context: Vec::new(),
+                dependencies: Vec::new(),
+            }],
+            upstream_outputs: Vec::new(),
+            superseded_components: Vec::new(),
+        }
+    }
 }
