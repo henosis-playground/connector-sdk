@@ -178,6 +178,19 @@ where
                     slice.generation, current.slice.generation
                 )));
             }
+            if slice.generation == current.slice.generation
+                && slice.components != current.slice.components
+            {
+                return Err(RuntimeError::State(
+                    "component definitions changed within one graph generation".into(),
+                ));
+            }
+            self.connector.validate_transition(
+                &current.slice,
+                &current.desired,
+                &slice,
+                &desired,
+            )?;
         }
         self.save(&Checkpoint {
             slice,
@@ -218,14 +231,6 @@ where
             let recovered = TargetSlice::from_recovered(self.connector.name(), &recovered)?;
             if recovered.desired_digest() != checkpoint.desired_digest {
                 return Err(RuntimeError::SequenceConflict(checkpoint.slice.sequence));
-            }
-            let decoded = self.connector.decode(&recovered)?;
-            let retained = serde_json::to_vec(&checkpoint.desired).map_err(RuntimeError::state)?;
-            let decoded = serde_json::to_vec(&decoded).map_err(RuntimeError::state)?;
-            if retained != decoded {
-                return Err(RuntimeError::State(
-                    "connector decode changed for a retained exact slice".into(),
-                ));
             }
             self.schedule(checkpoint.slice.graph_id, Duration::ZERO)
                 .await;
@@ -393,6 +398,7 @@ where
         match outcome {
             PlanOutcome::Ready {
                 outputs,
+                diagnostics,
                 publication,
             } => {
                 checkpoint.plan = None;
@@ -400,8 +406,8 @@ where
                     &checkpoint.slice,
                     Disposition::Ready,
                     outputs,
-                    Vec::new(),
-                    Some(publication),
+                    diagnostics,
+                    publication,
                 )?;
                 self.publish(checkpoint, snapshot).await?;
                 Span::current().record(crate::telemetry::RECONCILE_OUTCOME, "ready");

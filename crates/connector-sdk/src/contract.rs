@@ -37,6 +37,8 @@ pub struct Component {
     pub spec_hash: [u8; 32],
     /// Human-facing component name.
     pub name: String,
+    /// Declared output JSON schema bytes.
+    pub outputs_schema: Vec<u8>,
     /// Connector-owned opaque context bytes.
     pub connector_context: Vec<u8>,
     /// Unique declared dependency hashes.
@@ -221,6 +223,7 @@ fn parse_component(
     Ok(Component {
         spec_hash,
         name: name.into(),
+        outputs_schema: spec.outputs_schema.unwrap_or_default().to_vec(),
         connector_context: spec.connector_context.unwrap_or_default().to_vec(),
         dependencies: dependencies.into_iter().collect(),
     })

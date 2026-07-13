@@ -25,6 +25,33 @@ pub struct Diagnostic {
     pub pointer: Option<String>,
     /// Optional actionable guidance.
     pub help: Option<String>,
+    /// Optional lossless producer/consumer contract evidence.
+    pub contract_failure: Option<ContractFailureDetail>,
+}
+
+/// Lossless producer/consumer contract evidence.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ContractFailureDetail {
+    pub consumer: String,
+    pub producer: String,
+    pub pinned_sha: String,
+    pub resolved_sha: String,
+    pub outputs_schema_at_pinned_json: Vec<u8>,
+    pub outputs_schema_at_resolved_json: Vec<u8>,
+    pub consumed_paths: Vec<String>,
+    pub kind: ContractFailureKind,
+    pub excerpt: String,
+    pub source_url: String,
+}
+
+/// Renderer stage that rejected a producer/consumer contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ContractFailureKind {
+    Compile,
+    Render,
+    Validate,
+    Resolve,
 }
 
 /// Public diagnostic severity without exposing contract-generated enums.
@@ -38,9 +65,6 @@ pub enum DiagnosticSeverity {
     /// Terminal target or authoring failure.
     Error,
 }
-
-/// A non-empty-or-empty complete diagnostic collection.
-pub type Diagnostics = Vec<Diagnostic>;
 
 impl Diagnostic {
     /// Construct a terminal diagnostic.
@@ -70,6 +94,7 @@ impl Diagnostic {
             component_spec_hash: None,
             pointer: None,
             help: None,
+            contract_failure: None,
         }
     }
 
@@ -88,6 +113,12 @@ impl Diagnostic {
     /// Attach actionable guidance.
     pub fn help(mut self, help: impl Into<String>) -> Self {
         self.help = Some(help.into());
+        self
+    }
+
+    /// Attach lossless producer/consumer contract evidence.
+    pub fn contract_failure(mut self, detail: ContractFailureDetail) -> Self {
+        self.contract_failure = Some(detail);
         self
     }
 }
@@ -174,19 +205,22 @@ pub struct RetireContext<'a> {
 pub enum PlanOutcome<P> {
     /// The exact level is converged and has complete outputs.
     Ready {
-        /// One output for every current component.
+        /// One output for every current component, or none for an empty slice.
         outputs: Vec<Output>,
-        /// Target-native publication/observation evidence.
-        publication: Publication,
+        /// Non-error diagnostics that accompany readiness.
+        diagnostics: Vec<Diagnostic>,
+        /// Target-native evidence; absent only for an empty non-publishing
+        /// slice.
+        publication: Option<Publication>,
     },
     /// Persist this private plan and its redacted views before apply.
     Apply(PlanProposal<P>),
     /// Desired state is terminally invalid or target rejected the proposal.
-    Failed(Diagnostics),
+    Failed(Vec<Diagnostic>),
     /// No mutation was attempted; retry from fresh truth.
     Waiting {
         /// Safe progress diagnostics.
-        diagnostics: Diagnostics,
+        diagnostics: Vec<Diagnostic>,
         /// Target-selected wake policy.
         retry: Retry,
     },
@@ -195,15 +229,15 @@ pub enum PlanOutcome<P> {
 /// Result of applying one SDK-approved immutable plan.
 pub enum ApplyOutcome {
     /// One effect reached its postcondition; re-observe immediately.
-    Progress(Diagnostics),
+    Progress(Vec<Diagnostic>),
     /// A freshness fence changed without mutation; replan immediately.
-    Stale(Diagnostics),
+    Stale(Vec<Diagnostic>),
     /// Target rejected the exact operation terminally.
-    Failed(Diagnostics),
+    Failed(Vec<Diagnostic>),
     /// Outcome is safely retryable from the approved plan/current truth.
     Waiting {
         /// Safe progress diagnostics.
-        diagnostics: Diagnostics,
+        diagnostics: Vec<Diagnostic>,
         /// Target-selected wake policy.
         retry: Retry,
     },
@@ -218,7 +252,7 @@ pub enum RetireOutcome {
     /// Retirement cannot proceed yet.
     Waiting(Retry),
     /// Retirement is rejected by explicit target policy.
-    Blocked(Diagnostics),
+    Blocked(Vec<Diagnostic>),
 }
 
 /// Atomic report disposition derived by the runtime.
@@ -247,6 +281,17 @@ pub trait Connector: Send + Sync + 'static {
 
     /// Decode target-specific context and whole-slice invariants.
     fn decode(&self, slice: &TargetSlice) -> Result<Self::Desired, ContractError>;
+
+    /// Validate a newly decoded level against the retained accepted level.
+    fn validate_transition(
+        &self,
+        _previous_slice: &TargetSlice,
+        _previous_desired: &Self::Desired,
+        _next_slice: &TargetSlice,
+        _next_desired: &Self::Desired,
+    ) -> Result<(), ContractError> {
+        Ok(())
+    }
 
     /// Declare the native serialization scope explicitly.
     fn concurrency_scope(&self, desired: &Self::Desired) -> ConcurrencyScope;
