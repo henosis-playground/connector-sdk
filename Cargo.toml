@@ -45,7 +45,7 @@ uuid = { version = "1.17.0", features = ["v5", "v7"] }
 
 # This is intentionally the SDK's single core-contract re-lock point. Connector
 # crates consume the re-export below and do not depend on core directly.
-henosis-proto = { git = "https://github.com/henosis-playground/core.git", branch = "fix/verification-loop-1" }
+henosis-proto = { git = "https://github.com/henosis-playground/core.git", rev = "d3d9b98cc185fbc2b8e46e2ccdc38306e0665076" }
 
 connector-sdk = { path = "crates/connector-sdk" }
 
