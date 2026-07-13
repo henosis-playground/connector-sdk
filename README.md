@@ -1,6 +1,26 @@
-# {{PROJECT}}
+# connector-sdk
 
-{{DESCRIPTION}}
+Shared runtime for Henosis connectors. Connector crates implement typed target
+semantics—decode, observe, plan, apply, and retire—while this crate owns the
+Henosis push protocol, durable exact levels, report delivery, scheduling,
+retries, serving, and telemetry conventions.
+
+The SDK intentionally re-exports `henosis-proto`. It is the single Cargo
+re-lock point for the current core contract; connector crates should not depend
+on core directly.
+
+```rust,ignore
+#[async_trait::async_trait]
+impl connector_sdk::Connector for MyConnector {
+    // target domain types and lifecycle hooks
+}
+
+connector_sdk::serve(config, MyConnector::new(target)).await?;
+```
+
+Target identity, operation vocabulary, readiness, review transport, native
+diagnostic detail, and retirement policy remain connector-owned. The runtime
+does not define a universal resource DSL.
 
 ## Layout
 

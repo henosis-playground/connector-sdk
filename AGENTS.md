@@ -1,6 +1,6 @@
-# {{PROJECT}}
+# connector-sdk
 
-{{DESCRIPTION}}
+Shared runtime for Henosis connectors
 
 ## Layout
 

@@ -1,1 +1,245 @@
-// Replace this module with real integration tests.
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use buffa::Message as _;
+use buffa::MessageField;
+use buffa::MessageView as _;
+use connector_sdk::ApplyOutcome;
+use connector_sdk::Approved;
+use connector_sdk::Callback;
+use connector_sdk::CallbackError;
+use connector_sdk::ConcurrencyScope;
+use connector_sdk::Connector;
+use connector_sdk::ContractError;
+use connector_sdk::Diagnostic;
+use connector_sdk::Output;
+use connector_sdk::PassContext;
+use connector_sdk::PlanOutcome;
+use connector_sdk::PlanProposal;
+use connector_sdk::Publication;
+use connector_sdk::RetireContext;
+use connector_sdk::RetireOutcome;
+use connector_sdk::ReviewProjection;
+use connector_sdk::Runtime;
+use connector_sdk::RuntimeConfig;
+use connector_sdk::TargetSlice;
+use connector_sdk::henosis_proto::proto::henosis::v1::ComponentDispositionKind;
+use connector_sdk::henosis_proto::proto::henosis::v1::ComponentSpec;
+use connector_sdk::henosis_proto::proto::henosis::v1::GraphSlice;
+use connector_sdk::henosis_proto::proto::henosis::v1::ReconcileSliceRequest;
+use connector_sdk::henosis_proto::proto::henosis::v1::ReconcileSliceRequestView;
+use connector_sdk::henosis_proto::proto::henosis::v1::RegisteredComponentSpec;
+use connector_sdk::henosis_proto::proto::henosis::v1::ReportSliceRequest;
+use serde::Deserialize;
+use serde::Serialize;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Desired {
+    component: [u8; 32],
+}
+
+struct TestConnector {
+    pass: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Connector for TestConnector {
+    type Desired = Desired;
+    type Observation = ();
+    type Plan = String;
+
+    fn name(&self) -> &'static str {
+        "test"
+    }
+
+    fn decode(&self, slice: &TargetSlice) -> Result<Self::Desired, ContractError> {
+        Ok(Desired {
+            component: slice.components[0].spec_hash,
+        })
+    }
+
+    fn concurrency_scope(&self, _desired: &Self::Desired) -> ConcurrencyScope {
+        ConcurrencyScope::Connector
+    }
+
+    async fn observe(
+        &self,
+        _context: PassContext<'_>,
+        _desired: &Self::Desired,
+    ) -> Result<Self::Observation, PlanOutcome<Self::Plan>> {
+        Ok(())
+    }
+
+    async fn plan(
+        &self,
+        _context: PassContext<'_>,
+        desired: &Self::Desired,
+        _observed: &Self::Observation,
+    ) -> PlanOutcome<Self::Plan> {
+        if self.pass.load(Ordering::SeqCst) == 0 {
+            PlanOutcome::Apply(PlanProposal {
+                plan: "one-effect".into(),
+                review: ReviewProjection {
+                    json: serde_json::json!({"action":"create"}),
+                    markdown: "Create target".into(),
+                },
+            })
+        } else {
+            PlanOutcome::Ready {
+                outputs: vec![Output {
+                    component_spec_hash: desired.component,
+                    values: serde_json::json!({"url":"https://example.test"}),
+                }],
+                publication: Publication {
+                    revision: "observed:one".into(),
+                    uri: "test://target/one".into(),
+                },
+            }
+        }
+    }
+
+    async fn apply(
+        &self,
+        _context: PassContext<'_>,
+        _desired: &Self::Desired,
+        plan: &Approved<Self::Plan>,
+    ) -> ApplyOutcome {
+        assert_eq!(plan.plan(), "one-effect");
+        self.pass.fetch_add(1, Ordering::SeqCst);
+        ApplyOutcome::Progress(vec![Diagnostic::info(
+            "test.apply.complete",
+            "effect reached its postcondition",
+        )])
+    }
+
+    async fn retire(
+        &self,
+        _context: RetireContext<'_>,
+        _desired: Option<&Self::Desired>,
+    ) -> RetireOutcome {
+        RetireOutcome::Orphaned
+    }
+}
+
+#[derive(Default)]
+struct FakeCallback {
+    reports: Mutex<Vec<ReportSliceRequest>>,
+}
+
+impl Callback for FakeCallback {
+    fn report(
+        &self,
+        request: ReportSliceRequest,
+    ) -> Pin<Box<dyn Future<Output = Result<(), CallbackError>> + Send + '_>> {
+        Box::pin(async move {
+            self.reports.lock().unwrap().push(request);
+            Ok(())
+        })
+    }
+
+    fn fetch_slice(
+        &self,
+        _connector: &str,
+        _graph_id: [u8; 16],
+        _sequence: u64,
+    ) -> Pin<Box<dyn Future<Output = Result<GraphSlice, CallbackError>> + Send + '_>> {
+        Box::pin(async { unreachable!("fresh runtime does not fetch") })
+    }
+}
+
+#[tokio::test]
+async fn runtime_persists_plan_applies_once_and_reports_complete_ready() {
+    let root = tempfile::tempdir().unwrap();
+    let callback = Arc::new(FakeCallback::default());
+    let runtime = Runtime::new(
+        RuntimeConfig::new(root.path().into()),
+        TestConnector {
+            pass: AtomicUsize::new(0),
+        },
+        callback.clone(),
+    )
+    .unwrap();
+    let request = request(0, "value");
+    let bytes = request.encode_to_vec();
+    let view = ReconcileSliceRequestView::decode_view(&bytes).unwrap();
+    assert_eq!(runtime.accept(&view).await.unwrap(), 0);
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ready = callback.reports.lock().unwrap().iter().any(|request| {
+                let report = request.report.as_option().unwrap();
+                report.dispositions.iter().all(|disposition| {
+                    disposition.kind.as_ref().is_some_and(|kind| {
+                        kind.to_i32() == ComponentDispositionKind::Ready as i32
+                    })
+                })
+            });
+            if ready {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let reports = callback.reports.lock().unwrap();
+    let ready = reports.last().unwrap();
+    assert!(ready.publication_id.is_some());
+    assert_eq!(ready.report.outputs.len(), 1);
+    assert!(root.path().join("plans").is_dir());
+    assert!(root.path().join("reviews").is_dir());
+}
+
+#[tokio::test]
+async fn equal_sequence_conflict_is_rejected_after_atomic_acceptance() {
+    let root = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(
+        RuntimeConfig::new(root.path().into()),
+        TestConnector {
+            pass: AtomicUsize::new(0),
+        },
+        Arc::new(FakeCallback::default()),
+    )
+    .unwrap();
+    let first = request(7, "first");
+    let bytes = first.encode_to_vec();
+    let view = ReconcileSliceRequestView::decode_view(&bytes).unwrap();
+    runtime.accept(&view).await.unwrap();
+    let conflict = request(7, "different");
+    let bytes = conflict.encode_to_vec();
+    let view = ReconcileSliceRequestView::decode_view(&bytes).unwrap();
+    assert!(matches!(
+        runtime.accept(&view).await,
+        Err(connector_sdk::RuntimeError::SequenceConflict(7))
+    ));
+}
+
+fn request(sequence: u64, context: &str) -> ReconcileSliceRequest {
+    let spec = ComponentSpec {
+        name: Some("component".into()),
+        connector: Some("test".into()),
+        connector_context: Some(context.as_bytes().to_vec()),
+        ..Default::default()
+    };
+    let hash = blake3::hash(&spec.encode_to_vec()).as_bytes().to_vec();
+    ReconcileSliceRequest {
+        slice: MessageField::some(GraphSlice {
+            graph_id: Some(vec![1; 16]),
+            generation: Some(1),
+            sequence: Some(sequence),
+            connector: Some("test".into()),
+            components: vec![RegisteredComponentSpec {
+                hash: Some(hash),
+                spec: MessageField::some(spec),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
