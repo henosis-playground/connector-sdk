@@ -20,7 +20,9 @@ connector_sdk::serve(config, MyConnector::new(target)).await?;
 
 Target identity, operation vocabulary, readiness, review transport, native
 diagnostic detail, and retirement policy remain connector-owned. The runtime
-does not define a universal resource DSL.
+does not define a universal resource DSL. Plans are authoritative S2 objects; the
+versioned envelope and per-graph stream contract are documented in
+[`docs/plan-stream-v1.md`](docs/plan-stream-v1.md).
 
 ## Layout
 

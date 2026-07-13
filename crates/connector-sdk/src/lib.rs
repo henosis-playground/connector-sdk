@@ -15,8 +15,16 @@ mod server;
 pub mod telemetry;
 
 pub use artifacts::Approved;
+pub use artifacts::BlockedInput;
+pub use artifacts::MemoryPlanStore;
+pub use artifacts::PLAN_API_VERSION;
 pub use artifacts::PlanProposal;
+pub use artifacts::PlanStore;
+pub use artifacts::PlanStoreReceipt;
 pub use artifacts::ReviewProjection;
+pub use artifacts::S2PlanStore;
+pub use artifacts::S2PlanStoreConfig;
+pub use artifacts::UnknownSlot;
 pub use callback::Callback;
 pub use callback::CallbackError;
 pub use callback::CoreCallback;

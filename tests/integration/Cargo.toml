@@ -12,6 +12,7 @@ async-trait.workspace = true
 blake3.workspace = true
 buffa.workspace = true
 connector-sdk.workspace = true
+connector-sdk-conformance.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

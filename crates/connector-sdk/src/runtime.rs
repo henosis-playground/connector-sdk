@@ -29,26 +29,44 @@ use crate::RetireContext;
 use crate::RetireOutcome;
 use crate::TargetSlice;
 use crate::artifacts;
+use crate::artifacts::PlanIdentity;
 use crate::artifacts::PlanReference;
+use crate::artifacts::PlanStatus;
+use crate::artifacts::PlanStore;
 use crate::report;
 use crate::report::ReportSnapshot;
 
 /// Persistent runtime layout and retry policy.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RuntimeConfig {
-    /// Connector-owned durable state root.
+    /// Connector-owned durable state root used only for checkpoints and caches.
     pub state_dir: PathBuf,
+    /// Authoritative plan store. Production services use S2.
+    pub plan_store: Arc<dyn PlanStore>,
     /// Delay after unexpected runtime/callback failures.
     pub failure_retry: Duration,
 }
 
 impl RuntimeConfig {
-    /// Construct with a conservative two-second failure retry.
-    pub fn new(state_dir: PathBuf) -> Self {
+    /// Construct with an explicit authoritative plan store and conservative
+    /// two-second failure retry.
+    pub fn new(state_dir: PathBuf, plan_store: Arc<dyn PlanStore>) -> Self {
         Self {
             state_dir,
+            plan_store,
             failure_retry: Duration::from_secs(2),
         }
+    }
+}
+
+impl std::fmt::Debug for RuntimeConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RuntimeConfig")
+            .field("state_dir", &self.state_dir)
+            .field("plan_store", &"dyn PlanStore")
+            .field("failure_retry", &self.failure_retry)
+            .finish()
     }
 }
 
@@ -427,7 +445,13 @@ where
             if let Some(reference) = checkpoint.plan.clone() {
                 Span::current().record(crate::telemetry::RECONCILE_PHASE, "apply");
                 Span::current().record(crate::telemetry::PLAN_ID, &reference.digest);
-                let approved = artifacts::load(&reference)?;
+                let approved = artifacts::load(
+                    &self.config.state_dir,
+                    self.config.plan_store.as_ref(),
+                    graph_id,
+                    &reference,
+                )
+                .await?;
                 let outcome = self
                     .connector
                     .apply(context, &checkpoint.desired, &approved)
@@ -460,10 +484,15 @@ where
     ) -> Result<Option<Duration>, RuntimeError> {
         match outcome {
             PlanOutcome::Ready {
+                proposal,
                 outputs,
                 diagnostics,
                 publication,
             } => {
+                let reference = self
+                    .persist_plan(checkpoint, PlanStatus::Ready, &proposal)
+                    .await?;
+                Span::current().record(crate::telemetry::PLAN_ID, &reference.digest);
                 checkpoint.plan = None;
                 let publication_id = self.connector.publication_id(&checkpoint.slice, &outputs);
                 let snapshot = report::build(
@@ -479,12 +508,14 @@ where
                 Ok(None)
             }
             PlanOutcome::Apply(proposal) => {
-                let reference = artifacts::persist(
-                    &self.config.state_dir,
-                    checkpoint.slice.graph_id,
-                    checkpoint.slice.sequence,
-                    &proposal,
-                )?;
+                if proposal.plan.is_none() {
+                    return Err(RuntimeError::State(
+                        "apply outcome contains no executable plan".into(),
+                    ));
+                }
+                let reference = self
+                    .persist_plan(checkpoint, PlanStatus::Apply, &proposal)
+                    .await?;
                 Span::current().record(crate::telemetry::PLAN_ID, &reference.digest);
                 checkpoint.plan = Some(reference);
                 let snapshot = report::build(
@@ -493,7 +524,7 @@ where
                     Vec::new(),
                     vec![Diagnostic::info(
                         "connector.plan.approved",
-                        "immutable review plan persisted; apply is scheduled",
+                        "authoritative S2 plan appended; apply is scheduled",
                     )],
                     None,
                     None,
@@ -502,7 +533,14 @@ where
                 Span::current().record(crate::telemetry::RECONCILE_OUTCOME, "planned");
                 Ok(Some(Duration::ZERO))
             }
-            PlanOutcome::Failed(diagnostics) => {
+            PlanOutcome::Failed {
+                proposal,
+                diagnostics,
+            } => {
+                let reference = self
+                    .persist_plan(checkpoint, PlanStatus::Failed, &proposal)
+                    .await?;
+                Span::current().record(crate::telemetry::PLAN_ID, &reference.digest);
                 checkpoint.plan = None;
                 let snapshot = report::build(
                     &checkpoint.slice,
@@ -516,7 +554,16 @@ where
                 Span::current().record(crate::telemetry::RECONCILE_OUTCOME, "failed");
                 Ok(None)
             }
-            PlanOutcome::Waiting { diagnostics, retry } => {
+            PlanOutcome::Waiting {
+                proposal,
+                diagnostics,
+                retry,
+            } => {
+                let reference = self
+                    .persist_plan(checkpoint, PlanStatus::Blocked, &proposal)
+                    .await?;
+                Span::current().record(crate::telemetry::PLAN_ID, &reference.digest);
+                checkpoint.plan = None;
                 let snapshot = report::build(
                     &checkpoint.slice,
                     Disposition::Reconciling,
@@ -530,6 +577,27 @@ where
                 Ok(Some(retry.after))
             }
         }
+    }
+
+    async fn persist_plan(
+        &self,
+        checkpoint: &Checkpoint<C::Desired>,
+        status: PlanStatus,
+        proposal: &crate::PlanProposal<C::Plan>,
+    ) -> Result<PlanReference, RuntimeError> {
+        artifacts::persist(
+            &self.config.state_dir,
+            self.config.plan_store.as_ref(),
+            PlanIdentity {
+                connector: self.connector.name(),
+                graph: checkpoint.slice.graph_id,
+                generation: checkpoint.slice.generation,
+                sequence: checkpoint.slice.sequence,
+            },
+            status,
+            proposal,
+        )
+        .await
     }
 
     async fn handle_apply(

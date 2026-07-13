@@ -13,11 +13,13 @@ use buffa::MessageField;
 use buffa::MessageView as _;
 use connector_sdk::ApplyOutcome;
 use connector_sdk::Approved;
+use connector_sdk::BlockedInput;
 use connector_sdk::Callback;
 use connector_sdk::CallbackError;
 use connector_sdk::ConcurrencyScope;
 use connector_sdk::Connector;
 use connector_sdk::ContractError;
+use connector_sdk::MemoryPlanStore;
 use connector_sdk::Output;
 use connector_sdk::PassContext;
 use connector_sdk::PlanOutcome;
@@ -30,6 +32,7 @@ use connector_sdk::ReviewProjection;
 use connector_sdk::Runtime;
 use connector_sdk::RuntimeConfig;
 use connector_sdk::TargetSlice;
+use connector_sdk::UnknownSlot;
 use connector_sdk::henosis_proto::proto::henosis::v1::ComponentDispositionKind;
 use connector_sdk::henosis_proto::proto::henosis::v1::ComponentSpec;
 use connector_sdk::henosis_proto::proto::henosis::v1::GraphSlice;
@@ -85,15 +88,19 @@ impl Connector for ProbeConnector {
         _observed: &Self::Observation,
     ) -> PlanOutcome<Self::Plan> {
         if self.applied.load(Ordering::SeqCst) == 0 {
-            PlanOutcome::Apply(PlanProposal {
-                plan: "one-effect".into(),
-                review: ReviewProjection {
+            PlanOutcome::Apply(PlanProposal::executable(
+                "one-effect".into(),
+                ReviewProjection {
                     json: serde_json::json!({"action":"create"}),
                     markdown: "Create target".into(),
                 },
-            })
+            ))
         } else {
             PlanOutcome::Ready {
+                proposal: PlanProposal::declarative(ReviewProjection {
+                    json: serde_json::json!({"action":"none","status":"ready"}),
+                    markdown: "No changes; target is ready.".into(),
+                }),
                 outputs: vec![Output {
                     component_spec_hash: desired.component,
                     values: serde_json::json!({"url":"https://example.test"}),
@@ -169,7 +176,7 @@ pub async fn assert_push_ready_retire() {
     let root = tempfile::tempdir().unwrap();
     let callback = Arc::new(ProbeCallback::default());
     let runtime = Runtime::new(
-        RuntimeConfig::new(root.path().into()),
+        RuntimeConfig::new(root.path().into(), MemoryPlanStore::new()),
         ProbeConnector {
             applied: AtomicUsize::new(0),
             retirement_waits: AtomicUsize::new(1),
@@ -217,6 +224,175 @@ pub async fn assert_push_ready_retire() {
     })
     .await
     .expect("SDK conformance probe did not finish retirement");
+}
+
+struct ExplicitPlanConnector {
+    plan_pass: AtomicUsize,
+    mutations: AtomicUsize,
+    store: Arc<MemoryPlanStore>,
+}
+
+#[async_trait::async_trait]
+impl Connector for ExplicitPlanConnector {
+    type Desired = Desired;
+    type Observation = ();
+    type Plan = String;
+
+    fn name(&self) -> &'static str {
+        "sdk-conformance"
+    }
+
+    fn decode(&self, slice: &TargetSlice) -> Result<Self::Desired, ContractError> {
+        Ok(Desired {
+            component: slice.components[0].spec_hash,
+        })
+    }
+
+    fn concurrency_scope(&self, _desired: &Self::Desired) -> ConcurrencyScope {
+        ConcurrencyScope::Connector
+    }
+
+    async fn observe(
+        &self,
+        _context: PassContext<'_>,
+        _desired: &Self::Desired,
+    ) -> Result<Self::Observation, PlanOutcome<Self::Plan>> {
+        Ok(())
+    }
+
+    async fn plan(
+        &self,
+        _context: PassContext<'_>,
+        desired: &Self::Desired,
+        _observed: &Self::Observation,
+    ) -> PlanOutcome<Self::Plan> {
+        match self.plan_pass.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                let mut proposal = PlanProposal::declarative(ReviewProjection {
+                    json: serde_json::json!({"status":"blocked"}),
+                    markdown: "Blocked on producer output.".into(),
+                });
+                proposal.blocked_on_inputs.push(BlockedInput {
+                    path: "/inputs/url".into(),
+                    producer: hex::encode(desired.component),
+                    output: "url".into(),
+                });
+                PlanOutcome::Waiting {
+                    proposal,
+                    diagnostics: vec![connector_sdk::Diagnostic::info(
+                        "test.plan.blocked",
+                        "required producer output is unavailable",
+                    )],
+                    retry: Retry::after(Duration::from_millis(10)),
+                }
+            }
+            1 => {
+                let mut proposal = PlanProposal::executable(
+                    "mutate-once".into(),
+                    ReviewProjection {
+                        json: serde_json::json!({"action":"create"}),
+                        markdown: "Create target; deployment ID is assigned by provider.".into(),
+                    },
+                );
+                proposal.unknown_slots.push(UnknownSlot {
+                    path: "/outputs/deploymentId".into(),
+                    reason: "provider-assigned during apply".into(),
+                });
+                PlanOutcome::Apply(proposal)
+            }
+            _ => PlanOutcome::Ready {
+                proposal: PlanProposal::declarative(ReviewProjection {
+                    json: serde_json::json!({"status":"ready"}),
+                    markdown: "No changes.".into(),
+                }),
+                outputs: vec![Output {
+                    component_spec_hash: desired.component,
+                    values: serde_json::json!({"deploymentId":"deployment-1"}),
+                }],
+                diagnostics: Vec::new(),
+                publication: Some(Publication {
+                    revision: "deployment-1".into(),
+                    uri: "test://deployment-1".into(),
+                }),
+            },
+        }
+    }
+
+    async fn apply(
+        &self,
+        context: PassContext<'_>,
+        _desired: &Self::Desired,
+        plan: &Approved<Self::Plan>,
+    ) -> ApplyOutcome {
+        assert_eq!(plan.plan(), "mutate-once");
+        let records = self.store.records(context.graph_id).await;
+        assert_eq!(records.len(), 2, "S2 append must precede mutation");
+        let blocked: serde_json::Value = serde_json::from_slice(&records[0]).unwrap();
+        let apply: serde_json::Value = serde_json::from_slice(&records[1]).unwrap();
+        assert_eq!(blocked["status"], "blocked");
+        assert_eq!(blocked["blockedOnInputs"][0]["output"], "url");
+        assert_eq!(apply["status"], "apply");
+        assert_eq!(apply["unknownSlots"][0]["path"], "/outputs/deploymentId");
+        self.mutations.fetch_add(1, Ordering::SeqCst);
+        ApplyOutcome::Progress(Vec::new())
+    }
+
+    async fn retire(
+        &self,
+        _context: RetireContext<'_>,
+        _desired: Option<&Self::Desired>,
+    ) -> RetireOutcome {
+        RetireOutcome::Orphaned
+    }
+}
+
+/// Prove that blocked and apply plans are appended in graph order, that honest
+/// unknown/input declarations survive the envelope, and that mutation cannot
+/// run before the authoritative append.
+pub async fn assert_explicit_plan_stage() {
+    let root = tempfile::tempdir().unwrap();
+    let store = MemoryPlanStore::new();
+    let callback = Arc::new(ProbeCallback::default());
+    let runtime = Runtime::new(
+        RuntimeConfig::new(root.path().into(), store.clone()),
+        ExplicitPlanConnector {
+            plan_pass: AtomicUsize::new(0),
+            mutations: AtomicUsize::new(0),
+            store: store.clone(),
+        },
+        callback.clone(),
+    )
+    .unwrap();
+    let request = request();
+    let bytes = request.encode_to_vec();
+    let view = ReconcileSliceRequestView::decode_view(&bytes).unwrap();
+    runtime.accept(&view).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if store.records([1; 16]).await.len() >= 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("explicit plan conformance probe did not reach READY");
+    let records = store.records([1; 16]).await;
+    assert_eq!(records.len(), 3);
+    let statuses = records
+        .iter()
+        .map(|record| {
+            serde_json::from_slice::<serde_json::Value>(record).unwrap()["status"].clone()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        statuses,
+        vec![
+            serde_json::json!("blocked"),
+            serde_json::json!("apply"),
+            serde_json::json!("ready"),
+        ]
+    );
 }
 
 fn request() -> ReconcileSliceRequest {

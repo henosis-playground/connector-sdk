@@ -17,6 +17,7 @@ use connector_sdk::ConcurrencyScope;
 use connector_sdk::Connector;
 use connector_sdk::ContractError;
 use connector_sdk::Diagnostic;
+use connector_sdk::MemoryPlanStore;
 use connector_sdk::Output;
 use connector_sdk::PassContext;
 use connector_sdk::PlanOutcome;
@@ -99,15 +100,19 @@ impl Connector for TestConnector {
         _observed: &Self::Observation,
     ) -> PlanOutcome<Self::Plan> {
         if self.pass.load(Ordering::SeqCst) == 0 {
-            PlanOutcome::Apply(PlanProposal {
-                plan: "one-effect".into(),
-                review: ReviewProjection {
+            PlanOutcome::Apply(PlanProposal::executable(
+                "one-effect".into(),
+                ReviewProjection {
                     json: serde_json::json!({"action":"create"}),
                     markdown: "Create target".into(),
                 },
-            })
+            ))
         } else {
             PlanOutcome::Ready {
+                proposal: PlanProposal::declarative(ReviewProjection {
+                    json: serde_json::json!({"action":"none","status":"ready"}),
+                    markdown: "No changes; target is ready.".into(),
+                }),
                 outputs: vec![Output {
                     component_spec_hash: desired.component,
                     values: serde_json::json!({"url":"https://example.test"}),
@@ -191,7 +196,7 @@ async fn runtime_persists_plan_applies_once_and_reports_complete_ready() {
     let root = tempfile::tempdir().unwrap();
     let callback = Arc::new(FakeCallback::default());
     let runtime = Runtime::new(
-        RuntimeConfig::new(root.path().into()),
+        RuntimeConfig::new(root.path().into(), MemoryPlanStore::new()),
         TestConnector {
             pass: AtomicUsize::new(0),
             decodes: Arc::new(AtomicUsize::new(0)),
@@ -229,14 +234,18 @@ async fn runtime_persists_plan_applies_once_and_reports_complete_ready() {
     assert!(ready.publication_id.is_some());
     assert_eq!(ready.report.outputs.len(), 1);
     assert!(root.path().join("plans").is_dir());
-    assert!(root.path().join("reviews").is_dir());
+}
+
+#[tokio::test]
+async fn conformance_enforces_explicit_plan_stage() {
+    connector_sdk_conformance::assert_explicit_plan_stage().await;
 }
 
 #[tokio::test]
 async fn equal_sequence_conflict_is_rejected_after_atomic_acceptance() {
     let root = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(
-        RuntimeConfig::new(root.path().into()),
+        RuntimeConfig::new(root.path().into(), MemoryPlanStore::new()),
         TestConnector {
             pass: AtomicUsize::new(0),
             decodes: Arc::new(AtomicUsize::new(0)),
@@ -263,7 +272,7 @@ async fn equal_sequence_conflict_is_rejected_after_atomic_acceptance() {
 async fn transition_validation_receives_retained_desired_state() {
     let root = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(
-        RuntimeConfig::new(root.path().into()),
+        RuntimeConfig::new(root.path().into(), MemoryPlanStore::new()),
         TestConnector {
             pass: AtomicUsize::new(0),
             decodes: Arc::new(AtomicUsize::new(0)),
@@ -295,7 +304,7 @@ async fn restart_reuses_persisted_decode_output() {
     let request = request(9, "accepted-with-superseded-context");
     *callback.recovered.lock().unwrap() = request.slice.clone().into_option();
     let runtime = Runtime::new(
-        RuntimeConfig::new(root.path().into()),
+        RuntimeConfig::new(root.path().into(), MemoryPlanStore::new()),
         TestConnector {
             pass: AtomicUsize::new(0),
             decodes: Arc::clone(&decodes),
@@ -311,7 +320,7 @@ async fn restart_reuses_persisted_decode_output() {
     assert_eq!(decodes.load(Ordering::SeqCst), 1);
 
     let recovered = Runtime::new(
-        RuntimeConfig::new(root.path().into()),
+        RuntimeConfig::new(root.path().into(), MemoryPlanStore::new()),
         TestConnector {
             pass: AtomicUsize::new(1),
             decodes: Arc::clone(&decodes),
@@ -330,7 +339,7 @@ async fn conformance_push_ready_and_durable_waiting_retire() {
     let root = tempfile::tempdir().unwrap();
     let callback = Arc::new(FakeCallback::default());
     let runtime = Runtime::new(
-        RuntimeConfig::new(root.path().into()),
+        RuntimeConfig::new(root.path().into(), MemoryPlanStore::new()),
         TestConnector {
             pass: AtomicUsize::new(1),
             decodes: Arc::new(AtomicUsize::new(0)),

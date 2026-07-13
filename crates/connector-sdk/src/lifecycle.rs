@@ -203,8 +203,11 @@ pub struct RetireContext<'a> {
 
 /// Result of planning against fresh observation.
 pub enum PlanOutcome<P> {
-    /// The exact level is converged and has complete outputs.
+    /// The exact level is converged and has complete outputs. The no-op plan is
+    /// still appended before READY is reported.
     Ready {
+        /// Durable explicit plan for this observation.
+        proposal: PlanProposal<P>,
         /// One output for every current component, or none for an empty slice.
         outputs: Vec<Output>,
         /// Non-error diagnostics that accompany readiness.
@@ -216,9 +219,18 @@ pub enum PlanOutcome<P> {
     /// Persist this private plan and its redacted views before apply.
     Apply(PlanProposal<P>),
     /// Desired state is terminally invalid or target rejected the proposal.
-    Failed(Vec<Diagnostic>),
-    /// No mutation was attempted; retry from fresh truth.
+    /// The failed plan remains reviewable and durable.
+    Failed {
+        /// Durable explicit failed plan.
+        proposal: PlanProposal<P>,
+        /// Stable failure diagnostics.
+        diagnostics: Vec<Diagnostic>,
+    },
+    /// No mutation was attempted; retry from fresh truth. Blockers and unknowns
+    /// are carried by the durable plan proposal.
     Waiting {
+        /// Durable explicit blocked plan.
+        proposal: PlanProposal<P>,
         /// Safe progress diagnostics.
         diagnostics: Vec<Diagnostic>,
         /// Target-selected wake policy.
